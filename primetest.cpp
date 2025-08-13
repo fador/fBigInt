@@ -235,5 +235,17 @@ int main() {
   std::cout << "Encrypted Message: " << encryptedMessage << std::endl;
   std::cout << "Decrypted Message: " << decryptedMessage << std::endl;
 
+  // Quick prime generation smoke tests (small sizes for speed)
+  {
+    std::cout << "Generate 32bit prime" << std::endl;
+    BigInt ptest = BigInt::generatePrime(32); // 32-bit prime
+    std::cout << ptest << std::endl;
+    assert(ptest.isPrime());
+    auto pq = BigInt::generatePrimePair(64, 16);
+    assert(pq.first.isPrime());
+    assert(pq.second.isPrime());
+    assert(pq.first != pq.second);
+  }
+
   return 0;
 }

@@ -14,6 +14,7 @@ The BigInt library provides the following features:
 - Support for random number generation.
 - Support for modular arithmetic operations, including modular addition, subtraction, multiplication, and exponentiation.
 - Support for computing the greatest common divisor and the modular inverse of two integers.
+ - Fast prime generation with small-prime pre-sieving and Miller-Rabin (generatePrime / generatePrimePair).
 
 **Note:** The bitwise operations are known to have issues due to the library's internal base-10 representation.
 
@@ -40,6 +41,25 @@ if (c < d) {
     std::cout << "c is greater than or equal to d" << std::endl;
 }
 ```
+
+### Prime generation
+
+Generate a random 512-bit probable prime (default 20 MR rounds):
+
+```cpp
+BigInt p = BigInt::generatePrime(512);
+```
+
+Generate RSA-style two distinct primes totaling 1024 bits (32 MR rounds):
+
+```cpp
+auto pq = BigInt::generatePrimePair(1024, 32);
+BigInt p = pq.first;
+BigInt q = pq.second;
+BigInt n = p * q;
+```
+
+Increase the Miller-Rabin rounds for higher confidence (at cost of time). 32 rounds on 512+ bit numbers gives extremely low error probability.
 
 ## Installation
 
