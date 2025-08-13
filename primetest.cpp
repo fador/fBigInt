@@ -238,7 +238,7 @@ int main() {
   // Quick prime generation smoke tests (small sizes for speed)
   {
     std::cout << "Generate 32bit prime" << std::endl;
-    BigInt ptest = BigInt::generatePrime(32); // 32-bit prime
+    BigInt ptest = BigInt::generatePrime(128); // 32-bit prime
     std::cout << ptest << std::endl;
     assert(ptest.isPrime());
     auto pq = BigInt::generatePrimePair(64, 16);
