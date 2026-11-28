@@ -21,6 +21,12 @@
 #include <intrin.h>
 #endif
 
+#if defined(FBIGINT_ENABLE_THREADS)
+#include <atomic>
+#include <mutex>
+#include <thread>
+#endif
+
 
 #define VERSION "0.1.1"
 
@@ -110,6 +116,49 @@ private:
       }
     }
     return static_cast<uint32_t>(rem);
+  }
+
+  // Jacobi symbol (a/b), with b odd and positive.
+  static int jacobiU64(uint64_t a, uint64_t b)
+  {
+    int result = 1;
+    a %= b;
+    while (a != 0) {
+      while ((a & 1) == 0) {
+        a >>= 1;
+        uint32_t b8 = static_cast<uint32_t>(b & 7);
+        if (b8 == 3 || b8 == 5) result = -result;
+      }
+      uint64_t t = a;
+      a = b;
+      b = t;
+      if ((a & 3) == 3 && (b & 3) == 3) result = -result;
+      a %= b;
+    }
+    return (b == 1) ? result : 0;
+  }
+
+  // Jacobi symbol for a small (possibly negative) D and a large odd n.
+  static int jacobiSmallD(int64_t D, const std::vector<uint64_t> &n)
+  {
+    int result = 1;
+    uint64_t a;
+    if (D < 0) {
+      a = static_cast<uint64_t>(-D);
+      if ((n[0] & 3) == 3) result = -result;
+    } else {
+      a = static_cast<uint64_t>(D);
+    }
+
+    while ((a & 1) == 0) {
+      a >>= 1;
+      uint32_t n8 = static_cast<uint32_t>(n[0] & 7);
+      if (n8 == 3 || n8 == 5) result = -result;
+    }
+
+    if ((a & 3) == 3 && (n[0] & 3) == 3) result = -result;
+    uint32_t b = smallModLimbs(n, static_cast<uint32_t>(a));
+    return result * jacobiU64(b, a);
   }
 
   static BigInt fromLimbs(const std::vector<uint64_t> &limbs)
@@ -331,6 +380,129 @@ private:
       }
     }
 
+    bool isZeroPtr(const uint64_t *a) const
+    {
+      for (int i = 0; i < n; ++i) if (a[i] != 0) return false;
+      return true;
+    }
+
+    // out = (a + b) mod m, with a, b < m.
+    void addMod(const uint64_t *a, const uint64_t *b, uint64_t *out) const
+    {
+      uint64_t carry = 0;
+      for (int i = 0; i < n; ++i) {
+        uint64_t s = a[i] + b[i];
+        uint64_t c = (s < a[i]) ? 1 : 0;
+        s += carry;
+        c += (s < carry) ? 1 : 0;
+        out[i] = s;
+        carry = c;
+      }
+      if (carry || cmpN(out, mod.data(), n) >= 0) {
+        subN(out, mod.data(), n);
+      }
+    }
+
+    // out = (a - b) mod m, with a, b < m.
+    void subMod(const uint64_t *a, const uint64_t *b, uint64_t *out) const
+    {
+      uint64_t borrow = 0;
+      for (int i = 0; i < n; ++i) {
+        uint64_t bi = b[i];
+        uint64_t sub = bi + borrow;
+        uint64_t nb = (sub < bi) ? 1 : 0;
+        uint64_t ai = a[i];
+        out[i] = ai - sub;
+        if (ai < sub) nb = 1;
+        borrow = nb;
+      }
+      if (borrow) {
+        uint64_t carry = 0;
+        for (int i = 0; i < n; ++i) {
+          uint64_t s = out[i] + mod[i];
+          uint64_t c = (s < out[i]) ? 1 : 0;
+          s += carry;
+          c += (s < carry) ? 1 : 0;
+          out[i] = s;
+          carry = c;
+        }
+      }
+    }
+
+    // out = (-a) mod m.
+    void negMod(const uint64_t *a, uint64_t *out) const
+    {
+      if (isZeroPtr(a)) {
+        std::fill(out, out + n, 0);
+        return;
+      }
+      uint64_t borrow = 0;
+      for (int i = 0; i < n; ++i) {
+        uint64_t ai = a[i];
+        uint64_t sub = ai + borrow;
+        uint64_t nb = (sub < ai) ? 1 : 0;
+        uint64_t mi = mod[i];
+        out[i] = mi - sub;
+        if (mi < sub) nb = 1;
+        borrow = nb;
+      }
+    }
+
+    // out = a / 2 mod m (m is odd).
+    void halfMod(const uint64_t *a, uint64_t *out) const
+    {
+      uint64_t carry = 0;
+      if ((a[0] & 1) != 0) {
+        for (int i = 0; i < n; ++i) {
+          uint64_t s = a[i] + mod[i];
+          uint64_t c = (s < a[i]) ? 1 : 0;
+          s += carry;
+          c += (s < carry) ? 1 : 0;
+          out[i] = s;
+          carry = c;
+        }
+      } else {
+        for (int i = 0; i < n; ++i) out[i] = a[i];
+      }
+      for (int i = 0; i + 1 < n; ++i) {
+        out[i] = (out[i] >> 1) | (out[i + 1] << 63);
+      }
+      out[n - 1] = (out[n - 1] >> 1) | (carry << 63);
+    }
+
+    // out = a * k mod m for a small signed k.
+    void mulSmallMod(const uint64_t *a, int64_t k, uint64_t *out) const
+    {
+      if (k == 0) {
+        std::fill(out, out + n, 0);
+        return;
+      }
+      bool neg = (k < 0);
+      uint64_t mult = static_cast<uint64_t>(neg ? -k : k);
+
+      std::vector<uint64_t> copy;
+      const uint64_t *base = a;
+      if (out == a) {
+        copy.assign(a, a + n);
+        base = copy.data();
+      }
+      for (int i = 0; i < n; ++i) out[i] = base[i];
+      for (uint64_t t = 1; t < mult; ++t) addMod(out, base, out);
+      if (neg) negMod(out, out);
+    }
+
+    std::vector<uint64_t> smallToMont(int64_t v) const
+    {
+      std::vector<uint64_t> a(n, 0);
+      if (v >= 0) {
+        a[0] = static_cast<uint64_t>(v);
+      } else {
+        a[0] = static_cast<uint64_t>(-v);
+        negMod(a.data(), a.data());
+      }
+      return toMont(a);
+    }
+
     std::vector<uint64_t> toMont(const std::vector<uint64_t> &a) const
     {
       std::vector<uint64_t> aa(n, 0);
@@ -373,6 +545,63 @@ private:
         }
       }
       return result;
+    }
+
+    // Strong Lucas probable-prime test with Selfridge parameters (P=1).
+    // dExp is n+1 with all factors of two removed; s is the count of them.
+    bool strongLucas(int64_t D, int64_t Q,
+                     const std::vector<uint64_t> &dExp, int s) const
+    {
+      std::vector<uint64_t> U = oneM; // U_1
+      std::vector<uint64_t> V = oneM; // V_1 = P
+      std::vector<uint64_t> Qk = smallToMont(Q);
+      std::vector<uint64_t> Qm = Qk;
+
+      std::vector<uint64_t> U2(n), V2(n), Qk2(n), t1(n), t2(n);
+
+      int top = static_cast<int>(dExp.size()) - 1;
+      while (top > 0 && dExp[top] == 0) --top;
+      int topBit = 63;
+      while (((dExp[top] >> topBit) & 1) == 0) --topBit;
+
+      // Start from k=1 and consume the remaining bits of d.
+      for (int limb = top; limb >= 0; --limb) {
+        int startBit = (limb == top) ? topBit - 1 : 63;
+        for (int b = startBit; b >= 0; --b) {
+          bool bit = ((dExp[limb] >> b) & 1) != 0;
+
+          mul(U.data(), V.data(), U2.data());       // U_2k
+          mul(V.data(), V.data(), V2.data());       // V_k^2
+          mul(Qk.data(), Qk.data(), Qk2.data());    // Q^2k
+          mulSmallMod(Qk.data(), 2, t1.data());
+          subMod(V2.data(), t1.data(), V2.data());  // V_2k
+
+          if (bit) {
+            addMod(U2.data(), V2.data(), t1.data());
+            halfMod(t1.data(), U.data());            // U_2k+1
+            mulSmallMod(U2.data(), D, t2.data());
+            addMod(t2.data(), V2.data(), t2.data());
+            halfMod(t2.data(), V.data());            // V_2k+1
+            mul(Qk2.data(), Qm.data(), Qk.data());   // Q^2k+1
+          } else {
+            U.swap(U2);
+            V.swap(V2);
+            Qk.swap(Qk2);
+          }
+        }
+      }
+
+      if (isZeroPtr(U.data()) || isZeroPtr(V.data())) return true;
+
+      for (int r = 1; r < s; ++r) {
+        mul(V.data(), V.data(), V2.data());
+        mulSmallMod(Qk.data(), 2, t1.data());
+        subMod(V2.data(), t1.data(), V.data());
+        mul(Qk.data(), Qk.data(), Qk2.data());
+        Qk.swap(Qk2);
+        if (isZeroPtr(V.data())) return true;
+      }
+      return false;
     }
 
     // Uniform-ish witness in [2, m-2].
@@ -1065,6 +1294,25 @@ public:
   }
 
 private:
+  bool mrRoundMontgomery(const Montgomery &mont,
+                         const std::vector<uint64_t> &d, int s,
+                         const std::vector<uint64_t> &a) const
+  {
+    std::vector<uint64_t> x = mont.pow(mont.toMont(a), d);
+
+    if (Montgomery::cmpN(x.data(), mont.oneM.data(), mont.n) == 0) return true;
+    if (Montgomery::cmpN(x.data(), mont.negOneM.data(), mont.n) == 0) return true;
+
+    std::vector<uint64_t> sq(mont.n);
+    for (int r = 1; r < s; ++r) {
+      mont.mul(x.data(), x.data(), sq.data());
+      x.swap(sq);
+      if (Montgomery::cmpN(x.data(), mont.oneM.data(), mont.n) == 0) return false;
+      if (Montgomery::cmpN(x.data(), mont.negOneM.data(), mont.n) == 0) return true;
+    }
+    return false;
+  }
+
   // Miller-Rabin in limb/Montgomery arithmetic. Used for candidates above the
   // deterministic small-number range, where the vector<bool> arithmetic is far
   // too slow for 1024/2048-bit prime generation.
@@ -1083,24 +1331,7 @@ private:
 
     std::mt19937 generator(std::chrono::steady_clock::now().time_since_epoch().count());
     for (int round = 0; round < k; ++round) {
-      std::vector<uint64_t> a = mont.randomWitness(generator);
-      std::vector<uint64_t> x = mont.pow(mont.toMont(a), d);
-
-      if (Montgomery::cmpN(x.data(), mont.oneM.data(), mont.n) == 0) continue;
-      if (Montgomery::cmpN(x.data(), mont.negOneM.data(), mont.n) == 0) continue;
-
-      bool passed = false;
-      for (int r = 1; r < s; ++r) {
-        std::vector<uint64_t> sq(mont.n);
-        mont.mul(x.data(), x.data(), sq.data());
-        x.swap(sq);
-        if (Montgomery::cmpN(x.data(), mont.oneM.data(), mont.n) == 0) return false;
-        if (Montgomery::cmpN(x.data(), mont.negOneM.data(), mont.n) == 0) {
-          passed = true;
-          break;
-        }
-      }
-      if (!passed) return false;
+      if (!mrRoundMontgomery(mont, d, s, mont.randomWitness(generator))) return false;
     }
     return true;
   }
@@ -1137,14 +1368,82 @@ public:
     return isPrimeMontgomery(k);
   }
 
-  static BigInt generatePrime(int bitLength)
-  {
-    // Default to a reasonable number of Miller-Rabin rounds for security.
-    return generatePrime(bitLength, 40);
+  // Baillie-PSW probable-prime test (Miller-Rabin base 2 + strong Lucas),
+  // followed by `extraRounds` random Miller-Rabin rounds.
+  bool isPrimeBPSW(int extraRounds = 0) const {
+    if (*this <= 1) return false;
+    if (*this == 2 || *this == 3) return true;
+    if (isEven()) return false;
+    if (bits.size() <= 81) return isPrime(13);
+
+    std::vector<uint64_t> mod = toLimbs();
+    Montgomery mont(mod);
+
+    // n - 1 = d * 2^s
+    std::vector<uint64_t> d = mod;
+    d[0] -= 1;
+    int s = 0;
+    while ((d[0] & 1) == 0) {
+      Montgomery::shr1(d);
+      ++s;
+    }
+
+    // Miller-Rabin, base 2.
+    std::vector<uint64_t> two(1, 2);
+    if (!mrRoundMontgomery(mont, d, s, two)) return false;
+
+    // n + 1 = dL * 2^sL. Allow n+1 to need one extra limb (n = 2^(64k)-1).
+    std::vector<uint64_t> np1 = mod;
+    np1.push_back(0);
+    for (size_t i = 0; i < np1.size(); ++i) {
+      if (++np1[i] != 0) break;
+    }
+    std::vector<uint64_t> dL = np1;
+    int sL = 0;
+    while ((dL[0] & 1) == 0) {
+      Montgomery::shr1(dL);
+      ++sL;
+    }
+
+    // Selfridge parameter D: 5, -7, 9, -11, ...
+    int64_t absD = 5;
+    int sgn = 1;
+    int64_t D = 0;
+    while (true) {
+      D = sgn * absD;
+      int j = jacobiSmallD(D, mod);
+      if (j == -1) break;
+      if (j == 0) return false;
+      if (sgn == 1) {
+        sgn = -1;
+        absD += 2;
+      } else {
+        sgn = 1;
+        absD += 2;
+      }
+      if (absD > 1000) return false; // perfect square or pathological input
+    }
+
+    int64_t Q = (1 - D) / 4;
+    if (!mont.strongLucas(D, Q, dL, sL)) return false;
+
+    if (extraRounds > 0) {
+      std::mt19937 generator(std::chrono::steady_clock::now().time_since_epoch().count());
+      for (int i = 0; i < extraRounds; ++i) {
+        if (!mrRoundMontgomery(mont, d, s, mont.randomWitness(generator))) return false;
+      }
+    }
+    return true;
   }
 
-  // Randomized trial-division + Miller-Rabin generator. Used for sizes up to
-  // 81 bits (where isPrime() is deterministic and cheap) and as a fallback.
+  static BigInt generatePrime(int bitLength)
+  {
+    // BPSW plus two random Miller-Rabin rounds is the fast default.
+    return generatePrime(bitLength, 2);
+  }
+
+  // Randomized trial-division + BPSW/Miller-Rabin generator. Used for sizes
+  // up to 81 bits (where isPrime() is deterministic and cheap) and as a fallback.
   static BigInt generatePrimeSimple(int bitLength, int mrRounds)
   {
     if (bitLength < 2) return BigInt(2);
@@ -1184,8 +1483,10 @@ public:
         }
       }
 
-      if (!composite && candidate.isPrime(mrRounds)) {
-          return candidate;
+      if (!composite) {
+        bool isP = (bitLength <= 81) ? candidate.isPrime(13)
+                                     : candidate.isPrimeBPSW(mrRounds);
+        if (isP) return candidate;
       }
     }
   }
@@ -1218,9 +1519,52 @@ public:
     return primes;
   }
 
-  // Fast generator: pick a random odd start and sieve a whole window of odd
-  // candidates with all primes below 200000 before running Miller-Rabin.
-  // This avoids a full smallMod() pass for every rejected candidate.
+  // Sieve one random window and return a probable prime, or zero.
+  static BigInt primeFromSieveWindow(int bitLength, int mrRounds,
+                                     std::mt19937 &generator)
+  {
+#ifdef FBIGINT_SIEVE_WINDOW
+    static const int kWindow = FBIGINT_SIEVE_WINDOW;
+#else
+    static const int kWindow = 4096;
+#endif
+    static const BigInt kTwo(2);
+    std::vector<bool> composite(kWindow);
+
+    BigInt start = BigInt::generateRandom(bitLength, generator);
+    start.bits.resize(bitLength, false);
+    start.bits[bitLength - 1] = true;
+    start.bits[0] = true;
+    start.trim();
+
+    std::fill(composite.begin(), composite.end(), false);
+    std::vector<uint64_t> startLimbs = start.toLimbs();
+
+    // For each odd prime p, the first offset j with (start + 2*j) % p == 0
+    // is j = (-start mod p) * inverse(2) mod p.
+    for (uint32_t p : sievePrimes()) {
+      uint32_t r = smallModLimbs(startLimbs, p);
+      uint32_t rhs = (r == 0) ? 0 : p - r;
+      uint32_t inv2 = (p + 1) / 2;
+      uint32_t j = static_cast<uint32_t>((static_cast<uint64_t>(rhs) * inv2) % p);
+      for (; j < static_cast<uint32_t>(kWindow); j += p) {
+        composite[j] = true;
+      }
+    }
+
+    BigInt candidate = start;
+    for (int j = 0; j < kWindow; ++j) {
+      if (!composite[j] && static_cast<int>(candidate.bits.size()) == bitLength) {
+        bool isP = (bitLength <= 81) ? candidate.isPrime(13)
+                                     : candidate.isPrimeBPSW(mrRounds);
+        if (isP) return candidate;
+      }
+      candidate += kTwo;
+    }
+    return BigInt(0);
+  }
+
+  // Fast generator: pick random windows and sieve them before BPSW/MR.
   static BigInt generatePrimeFast(int bitLength, int mrRounds)
   {
     // Up to 81 bits the deterministic Miller-Rabin path in isPrime() is cheap
@@ -1230,53 +1574,71 @@ public:
       return generatePrimeSimple(bitLength, mrRounds);
     }
 
-#ifdef FBIGINT_SIEVE_WINDOW
-    static const int kWindow = FBIGINT_SIEVE_WINDOW;
-#else
-    static const int kWindow = 4096;
-#endif
-    static const BigInt kTwo(2);
-    std::vector<bool> composite(kWindow);
     std::mt19937 generator(std::chrono::steady_clock::now().time_since_epoch().count());
-
     while (true) {
-      BigInt start = BigInt::generateRandom(bitLength, generator);
-      start.bits.resize(bitLength, false);
-      start.bits[bitLength - 1] = true;
-      start.bits[0] = true;
-      start.trim();
-
-      std::fill(composite.begin(), composite.end(), false);
-      std::vector<uint64_t> startLimbs = start.toLimbs();
-
-      // For each odd prime p, the first offset j with (start + 2*j) % p == 0
-      // is j = (-start mod p) * inverse(2) mod p.
-      for (uint32_t p : sievePrimes()) {
-        uint32_t r = smallModLimbs(startLimbs, p);
-        uint32_t rhs = (r == 0) ? 0 : p - r;
-        uint32_t inv2 = (p + 1) / 2;
-        uint32_t j = static_cast<uint32_t>((static_cast<uint64_t>(rhs) * inv2) % p);
-        for (; j < static_cast<uint32_t>(kWindow); j += p) {
-          composite[j] = true;
-        }
-      }
-
-      BigInt candidate = start;
-      for (int j = 0; j < kWindow; ++j) {
-        if (!composite[j] && static_cast<int>(candidate.bits.size()) == bitLength) {
-          if (candidate.isPrime(mrRounds)) {
-            return candidate;
-          }
-        }
-        candidate += kTwo;
-      }
+      BigInt p = primeFromSieveWindow(bitLength, mrRounds, generator);
+      if (p) return p;
     }
   }
 
   static BigInt generatePrimeFast(int bitLength)
   {
-    return generatePrimeFast(bitLength, 40);
+    return generatePrimeFast(bitLength, 2);
   }
+
+#ifdef FBIGINT_ENABLE_THREADS
+  // Optional parallel candidate search. Requires -DFBIGINT_ENABLE_THREADS
+  // (and -pthread when linking on POSIX systems).
+  static BigInt generatePrimeParallel(int bitLength, int mrRounds = 2,
+                                      int threadCount = 0)
+  {
+    if (bitLength < 82) {
+      return generatePrimeSimple(bitLength, mrRounds);
+    }
+    if (threadCount <= 0) {
+      threadCount = static_cast<int>(std::thread::hardware_concurrency());
+    }
+    if (threadCount < 1) threadCount = 1;
+    if (threadCount > 64) threadCount = 64;
+    if (threadCount == 1) return generatePrimeFast(bitLength, mrRounds);
+
+    std::atomic<bool> found(false);
+    std::mutex mtx;
+    BigInt result(0);
+    const uint64_t seedBase =
+        static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+
+    std::vector<std::thread> workers;
+    workers.reserve(threadCount);
+    try {
+      for (int t = 0; t < threadCount; ++t) {
+        workers.emplace_back([&, t]() {
+          try {
+            std::mt19937 gen(static_cast<uint32_t>(
+                seedBase + 0x9e3779b97f4a7c15ULL * (t + 1)));
+            while (!found.load(std::memory_order_relaxed)) {
+              BigInt p = primeFromSieveWindow(bitLength, mrRounds, gen);
+              if (p) {
+                std::lock_guard<std::mutex> lock(mtx);
+                if (!found.exchange(true)) result = p;
+                return;
+              }
+            }
+          } catch (...) {
+            // Let the remaining workers continue; the caller falls back to
+            // the single-threaded path if no result is produced.
+          }
+        });
+      }
+    } catch (...) {
+      // If a thread cannot be created, let the existing workers finish.
+    }
+
+    for (auto &worker : workers) worker.join();
+    if (!result) return generatePrimeFast(bitLength, mrRounds);
+    return result;
+  }
+#endif
 
   static BigInt generatePrime(int bitLength, int mrRounds)
   {
@@ -1286,7 +1648,7 @@ public:
   }
 
   // Generate two distinct primes of roughly half totalBits each (useful for RSA keygen)
-  static std::pair<BigInt, BigInt> generatePrimePair(int totalBits, int mrRounds=40) {
+  static std::pair<BigInt, BigInt> generatePrimePair(int totalBits, int mrRounds=2) {
     // There is no pair of distinct primes with 1+1 or 2+2 bits.
     if (totalBits < 3 || totalBits == 4) {
       throw std::invalid_argument("generatePrimePair requires totalBits >= 3 and != 4");

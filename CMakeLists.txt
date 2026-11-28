@@ -24,6 +24,13 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 
 add_executable(primetest ${SOURCES})
 
+option(FBIGINT_ENABLE_THREADS "Enable optional parallel prime generation" OFF)
+if(FBIGINT_ENABLE_THREADS)
+  find_package(Threads REQUIRED)
+  target_compile_definitions(primetest PRIVATE FBIGINT_ENABLE_THREADS)
+  target_link_libraries(primetest PRIVATE Threads::Threads)
+endif()
+
 if(UNIX)
   install(FILES ${HEADERS} DESTINATION /usr/local/include)
 elseif(WIN32)

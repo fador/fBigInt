@@ -189,6 +189,13 @@ bool tests() {
   assert(dd == d_real);
 
   
+  // BPSW known cases: base-2 pseudoprimes and all-ones/perfect-square shapes.
+  assert(!BigInt(2047).isPrimeBPSW(2));
+  assert(!BigInt(561).isPrimeBPSW(0));
+  assert(((BigInt(1) << 127) - 1).isPrimeBPSW(2));
+  assert(!((BigInt(1) << 128) - 1).isPrimeBPSW(2));
+  assert(!(((BigInt(1) << 512) + 1) * ((BigInt(1) << 512) + 1)).isPrimeBPSW(2));
+
   // Fixed edge cases from differential verification.
   assert(BigInt::modPow(BigInt(-3), BigInt(1), BigInt(5)) == BigInt(2));
   assert(BigInt::modPow(BigInt(2), BigInt(-1), BigInt(5)) == BigInt(3));
@@ -209,14 +216,24 @@ bool tests() {
   assert(fast_prime >= (BigInt(1) << 63));
   assert(fast_prime < (BigInt(1) << 64));
 
-  // Large-prime path (limb/Montgomery arithmetic).
-  BigInt p1024 = BigInt::generatePrimeFast(1024, 40);
+#ifdef FBIGINT_ENABLE_THREADS
+  // Optional parallel candidate search.
+  BigInt parallel_prime = BigInt::generatePrimeParallel(256, 2, 4);
+  assert(parallel_prime.isPrime(20));
+  assert(parallel_prime >= (BigInt(1) << 255));
+  assert(parallel_prime < (BigInt(1) << 256));
+#endif
+
+  // Large-prime path (limb/Montgomery arithmetic, BPSW + 2 MR rounds).
+  BigInt p1024 = BigInt::generatePrimeFast(1024);
   assert(p1024.isPrime(40));
+  assert(p1024.isPrimeBPSW(2));
   assert(p1024 >= (BigInt(1) << 1023));
   assert(p1024 < (BigInt(1) << 1024));
 
-  BigInt p2048 = BigInt::generatePrimeFast(2048, 40);
+  BigInt p2048 = BigInt::generatePrimeFast(2048);
   assert(p2048.isPrime(40));
+  assert(p2048.isPrimeBPSW(2));
   assert(p2048 >= (BigInt(1) << 2047));
   assert(p2048 < (BigInt(1) << 2048));
 

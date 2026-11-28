@@ -14,7 +14,7 @@ The BigInt library provides the following features:
 - Support for random number generation.
 - Support for modular arithmetic operations, including modular addition, subtraction, multiplication, and exponentiation.
 - Support for computing the greatest common divisor and the modular inverse of two integers.
-- Fast prime generation with a windowed small-prime sieve, 64-bit-limb Montgomery arithmetic, and Miller-Rabin (`generatePrimeFast` / `generatePrime` / `generatePrimePair`).
+- Fast prime generation with a windowed small-prime sieve, 64-bit-limb Montgomery arithmetic, and Baillie-PSW (`generatePrimeFast` / `generatePrime` / `generatePrimePair`).
 
 **Note:** The bitwise operators `&`, `|`, `^` operate on magnitudes and ignore the sign; they are intended for non-negative values.
 
@@ -44,38 +44,58 @@ if (c < d) {
 
 ### Prime generation
 
-Generate a random 512-bit probable prime (default 40 MR rounds):
+Generate a random 512-bit probable prime (BPSW + 2 MR rounds by default):
 
 ```cpp
 BigInt p = BigInt::generatePrime(512);
 ```
 
 `generatePrime` uses a windowed sieve: a random odd start is chosen and a whole
-window of candidates is sieved with every prime below 200000 before Miller-Rabin.
-This removes most candidates without a per-candidate `smallMod()` pass. Large
-candidates use 64-bit-limb Montgomery arithmetic, so 1024- and 2048-bit primes
-take well under a few seconds. The same implementation is available directly as
-`generatePrimeFast`:
+window of candidates is sieved with every prime below 200000 before the
+primality test. This removes most candidates without a per-candidate
+`smallMod()` pass. Large candidates use 64-bit-limb Montgomery arithmetic and
+the Baillie-PSW test (Miller-Rabin base 2 plus a strong Lucas test), followed by
+`mrRounds` random Miller-Rabin rounds (default 2). The same implementation is
+available directly as `generatePrimeFast`:
 
 ```cpp
 BigInt p = BigInt::generatePrimeFast(512);
 ```
 
-For sizes up to 81 bits `generatePrimeFast` falls back to the simple path: Miller-Rabin
-with the first 13 prime bases is a proven deterministic test there, and the sieve
-would cost more than it saves.
+For sizes up to 81 bits the generators use Miller-Rabin with the first 13 prime
+bases, which is a proven deterministic test there and is faster than the sieve.
 
-Generate RSA-style two distinct primes totaling 1024 bits (40 MR rounds):
+Generate RSA-style two distinct primes totaling 1024 bits:
 
 ```cpp
-auto pq = BigInt::generatePrimePair(1024, 40);
+auto pq = BigInt::generatePrimePair(1024);   // BPSW + 2 MR rounds each
 BigInt p = pq.first;
 BigInt q = pq.second;
 BigInt n = p * q;
 ```
 
-Increase the Miller-Rabin rounds for higher confidence (at cost of time). 40
-rounds on 512+ bit numbers gives extremely low error probability.
+The `mrRounds` argument means additional random Miller-Rabin rounds after BPSW.
+Increase it for more confidence at the cost of time:
+
+```cpp
+BigInt p = BigInt::generatePrime(512, 8);    // BPSW + 8 MR rounds
+```
+
+`isPrime(k)` is unchanged: it performs `k` random Miller-Rabin rounds directly
+(40 by default) and is a separate API from the generator's BPSW path.
+`isPrimeBPSW(extraRounds)` exposes the BPSW test directly.
+
+### Parallel prime search (optional)
+
+Compile with `-DFBIGINT_ENABLE_THREADS` (and `-pthread` when linking on POSIX)
+to enable parallel candidate search:
+
+```cpp
+// bitLength, extra MR rounds, thread count (0 = hardware_concurrency)
+BigInt p = BigInt::generatePrimeParallel(2048, 2, 4);
+```
+
+The regular `generatePrime` / `generatePrimeFast` paths stay single-threaded.
 
 ## Installation
 
