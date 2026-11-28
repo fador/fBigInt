@@ -1,5 +1,6 @@
 #include "fbigint.hpp"
 #include <cassert>
+#include <climits>
 #include <iostream>
 
 void operator_tests() {
@@ -199,6 +200,31 @@ void operator_tests() {
     BigInt shift_right_assign("10");
     shift_right_assign >>= 2;
     assert(shift_right_assign == BigInt("2"));
+
+    // Integral overloads: no narrowing to int.
+    BigInt assign_ll;
+    assign_ll = 4294967296LL;
+    assert(assign_ll == BigInt("4294967296"));
+    assign_ll = -1234567890123456789LL;
+    assert(assign_ll == BigInt("-1234567890123456789"));
+
+    BigInt wide(4294967296LL);
+    assert(wide + 4294967296LL == BigInt("8589934592"));
+    assert(wide * 4294967296LL == BigInt("18446744073709551616"));
+    assert(wide / 4294967296LL == BigInt("1"));
+    assert(wide % 4294967296LL == BigInt("0"));
+    assert(wide >= 4294967296LL);
+    assert(wide <= 4294967296LL);
+
+    // int overloads for the operators that were missing them.
+    assert((BigInt(12) | 5) == BigInt(13));
+    assert((BigInt(12) ^ 5) == BigInt(9));
+    assert(BigInt(20) >= 10);
+    assert(BigInt(10) >= 10);
+
+    // LLONG_MIN must not overflow during construction.
+    BigInt ll_min(LLONG_MIN);
+    assert(ll_min == BigInt("-9223372036854775808"));
 
     std::cout << "Operator tests passed!" << std::endl;
 }

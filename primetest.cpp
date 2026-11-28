@@ -189,6 +189,37 @@ bool tests() {
   assert(dd == d_real);
 
   
+  // Fixed edge cases from differential verification.
+  assert(BigInt::modPow(BigInt(-3), BigInt(1), BigInt(5)) == BigInt(2));
+  assert(BigInt::modPow(BigInt(2), BigInt(-1), BigInt(5)) == BigInt(3));
+  assert(BigInt::modInverse(BigInt(-3), BigInt(11)) == BigInt(7));
+  assert(BigInt::modInverse(BigInt(1), BigInt(1)) == BigInt(0));
+
+  // generatePrime must terminate for small bit lengths too.
+  for (int bits = 2; bits <= 10; ++bits) {
+    BigInt p = BigInt::generatePrime(bits, 8);
+    assert(p.isPrime(8));
+    assert(p >= (BigInt(1) << (bits - 1)));
+    assert(p < (BigInt(1) << bits));
+  }
+
+  // Fast windowed-sieve path.
+  BigInt fast_prime = BigInt::generatePrimeFast(64, 8);
+  assert(fast_prime.isPrime(8));
+  assert(fast_prime >= (BigInt(1) << 63));
+  assert(fast_prime < (BigInt(1) << 64));
+
+  // Large-prime path (limb/Montgomery arithmetic).
+  BigInt p1024 = BigInt::generatePrimeFast(1024, 40);
+  assert(p1024.isPrime(40));
+  assert(p1024 >= (BigInt(1) << 1023));
+  assert(p1024 < (BigInt(1) << 1024));
+
+  BigInt p2048 = BigInt::generatePrimeFast(2048, 40);
+  assert(p2048.isPrime(40));
+  assert(p2048 >= (BigInt(1) << 2047));
+  assert(p2048 < (BigInt(1) << 2048));
+
   std::cout << "All tests passed!\n";
   return true;
 }

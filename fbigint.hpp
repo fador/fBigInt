@@ -15,6 +15,11 @@
 #include <chrono>
 #include <stdexcept>
 #include <functional>
+#include <type_traits>
+
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#endif
 
 
 #define VERSION "0.1.1"
@@ -36,7 +41,7 @@ private:
     uint64_t rem = 0;
     for (int i = (int)bits.size() - 1; i >= 0; --i) {
         // Shift remainder left and add the current bit.
-        rem = (rem << 1) | bits[i];
+        rem = (rem << 1) | (bits[i] ? 1u : 0u);
         // Keep the remainder small to prevent overflow and improve speed.
         if (rem >= p) {
             rem %= p;
@@ -44,6 +49,368 @@ private:
     }
     return static_cast<uint32_t>(rem);
   }
+
+  // Build the magnitude from any integral type without narrowing.
+  template <typename T>
+  typename std::enable_if<std::is_signed<T>::value>::type
+  initFromIntegral(T num) {
+    typedef typename std::make_unsigned<T>::type U;
+    if (num < 0) {
+      sign = true;
+      storeMagnitude(static_cast<U>(0) - static_cast<U>(num));
+    } else {
+      storeMagnitude(static_cast<U>(num));
+    }
+  }
+
+  template <typename T>
+  typename std::enable_if<!std::is_signed<T>::value>::type
+  initFromIntegral(T num) {
+    typedef typename std::make_unsigned<T>::type U;
+    storeMagnitude(static_cast<U>(num));
+  }
+
+  template <typename U>
+  void storeMagnitude(U mag) {
+    if (mag == 0) {
+      bits.push_back(false);
+      return;
+    }
+    while (mag > 0) {
+      bits.push_back((mag & 1) != 0);
+      mag >>= 1;
+    }
+  }
+
+  // Accept every integral type except bool without narrowing to int.
+  template <typename T>
+  using EnableIfIntegral = typename std::enable_if<
+      std::is_integral<T>::value && !std::is_same<T, bool>::value, int>::type;
+
+  std::vector<uint64_t> toLimbs() const
+  {
+    const int nLimbs = static_cast<int>((bits.size() + 63) / 64);
+    std::vector<uint64_t> limbs(nLimbs, 0);
+    for (size_t i = 0; i < bits.size(); ++i) {
+      if (bits[i]) limbs[i >> 6] |= 1ULL << (i & 63);
+    }
+    return limbs;
+  }
+
+  // Modulo a small prime (< 2^32) by consuming two 32-bit chunks per limb.
+  // This is far fewer inner iterations than the bit-by-bit smallMod().
+  static uint32_t smallModLimbs(const std::vector<uint64_t> &a, uint32_t p)
+  {
+    uint64_t rem = 0;
+    for (int i = static_cast<int>(a.size()) - 1; i >= 0; --i) {
+      uint64_t limb = a[i];
+      for (int shift = 32; shift >= 0; shift -= 32) {
+        uint32_t chunk = static_cast<uint32_t>((limb >> shift) & 0xffffffffu);
+        rem = ((rem << 32) | chunk) % p;
+      }
+    }
+    return static_cast<uint32_t>(rem);
+  }
+
+  static BigInt fromLimbs(const std::vector<uint64_t> &limbs)
+  {
+    int top = static_cast<int>(limbs.size()) - 1;
+    while (top > 0 && limbs[top] == 0) --top;
+
+    int nbits = 0;
+    if (top >= 0) {
+      uint64_t v = limbs[top];
+      while (v) {
+        ++nbits;
+        v >>= 1;
+      }
+      nbits += 64 * top;
+    }
+
+    BigInt result;
+    result.bits.assign(nbits > 0 ? nbits : 1, false);
+    for (int i = 0; i <= top; ++i) {
+      uint64_t v = limbs[i];
+      for (int b = 0; b < 64; ++b) {
+        if ((v >> b) & 1) result.bits[64 * i + b] = true;
+      }
+    }
+    result.trim();
+    return result;
+  }
+
+  // ---- Limb-based Montgomery arithmetic (fast path for large moduli) ----
+  //
+  // The public BigInt representation is a vector<bool>; that is convenient but
+  // very slow for repeated modular multiplication. Prime generation spends
+  // almost all its time in Miller-Rabin, so use 64-bit limbs and Montgomery
+  // reduction for large candidates instead.
+  class Montgomery
+  {
+  public:
+    std::vector<uint64_t> mod;    // modulus, LSB first, n limbs
+    std::vector<uint64_t> oneM;   // R mod m      (Montgomery representation of 1)
+    std::vector<uint64_t> negOneM;// -R mod m     (Montgomery representation of -1)
+    std::vector<uint64_t> r2;     // R^2 mod m
+    std::vector<uint64_t> unit;   // 1
+    uint64_t m0inv;               // -m[0]^{-1} mod 2^64
+    int n;
+
+    explicit Montgomery(const std::vector<uint64_t> &m)
+        : mod(m), m0inv(0), n(static_cast<int>(m.size()))
+    {
+      // Newton iteration doubles the number of correct bits each step.
+      uint64_t inv = 1;
+      for (int i = 0; i < 6; ++i) inv *= 2 - mod[0] * inv;
+      m0inv = 0 - inv;
+
+      // R mod m, by doubling 1 exactly 64*n times.
+      oneM.assign(n, 0);
+      oneM[0] = 1;
+      for (int k = 0; k < 64 * n; ++k) doubleMod(oneM);
+
+      // R^2 mod m, by continuing to double.
+      r2 = oneM;
+      for (int k = 0; k < 64 * n; ++k) doubleMod(r2);
+
+      negOneM = mod;
+      subN(negOneM.data(), oneM.data(), n);
+
+      unit.assign(n, 0);
+      unit[0] = 1;
+      scratch.assign(2 * n + 2, 0);
+    }
+
+    static uint64_t mul128(uint64_t a, uint64_t b, uint64_t *hi)
+    {
+#if defined(__SIZEOF_INT128__)
+      unsigned __int128 p = (unsigned __int128)a * b;
+      *hi = static_cast<uint64_t>(p >> 64);
+      return static_cast<uint64_t>(p);
+#elif defined(_MSC_VER) && defined(_M_X64)
+      return _umul128(a, b, hi);
+#else
+      uint64_t a0 = a & 0xffffffffu, a1 = a >> 32;
+      uint64_t b0 = b & 0xffffffffu, b1 = b >> 32;
+      uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+      uint64_t mid = (p00 >> 32) + (p01 & 0xffffffffu) + (p10 & 0xffffffffu);
+      *hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+      return (p00 & 0xffffffffu) | (mid << 32);
+#endif
+    }
+
+    static int cmpN(const uint64_t *a, const uint64_t *b, int n)
+    {
+      for (int i = n - 1; i >= 0; --i) {
+        if (a[i] < b[i]) return -1;
+        if (a[i] > b[i]) return 1;
+      }
+      return 0;
+    }
+
+    // a -= b; returns the final borrow.
+    static uint64_t subN(uint64_t *a, const uint64_t *b, int n)
+    {
+      uint64_t borrow = 0;
+      for (int i = 0; i < n; ++i) {
+        uint64_t bi = b[i];
+        uint64_t sub = bi + borrow;
+        uint64_t newBorrow = (sub < bi) ? 1 : 0;
+        uint64_t ai = a[i];
+        a[i] = ai - sub;
+        if (ai < sub) newBorrow = 1;
+        borrow = newBorrow;
+      }
+      return borrow;
+    }
+
+    static void subOne(std::vector<uint64_t> &a)
+    {
+      for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i] != 0) {
+          --a[i];
+          return;
+        }
+        a[i] = ~0ULL;
+      }
+    }
+
+    static void shr1(std::vector<uint64_t> &a)
+    {
+      for (size_t i = 0; i + 1 < a.size(); ++i) {
+        a[i] = (a[i] >> 1) | (a[i + 1] << 63);
+      }
+      a.back() >>= 1;
+    }
+
+    static int clz64(uint64_t x)
+    {
+      if (x == 0) return 64;
+      int n = 0;
+      while ((x & (1ULL << 63)) == 0) {
+        x <<= 1;
+        ++n;
+      }
+      return n;
+    }
+
+    static int bitLength(const std::vector<uint64_t> &a)
+    {
+      int i = static_cast<int>(a.size()) - 1;
+      while (i > 0 && a[i] == 0) --i;
+      if (a[i] == 0) return 0;
+      return 64 * i + (64 - clz64(a[i]));
+    }
+
+    void doubleMod(std::vector<uint64_t> &r) const
+    {
+      uint64_t carry = 0;
+      for (int i = 0; i < n; ++i) {
+        uint64_t next = r[i] >> 63;
+        r[i] = (r[i] << 1) | carry;
+        carry = next;
+      }
+      if (carry || cmpN(r.data(), mod.data(), n) >= 0) {
+        subN(r.data(), mod.data(), n);
+      }
+    }
+
+    // out = a * b * R^{-1} mod m, with a, b, out all n limbs.
+    void mul(const uint64_t *a, const uint64_t *b, uint64_t *out) const
+    {
+      std::fill(scratch.begin(), scratch.end(), 0);
+
+      // Full product: scratch[0 .. 2n-1].
+      for (int i = 0; i < n; ++i) {
+        uint64_t carry = 0;
+        for (int j = 0; j < n; ++j) {
+          uint64_t hi;
+          uint64_t lo = mul128(a[i], b[j], &hi);
+          uint64_t s = scratch[i + j] + lo;
+          uint64_t c = (s < lo) ? 1 : 0;
+          s += carry;
+          c += (s < carry) ? 1 : 0;
+          scratch[i + j] = s;
+          carry = hi + c;
+        }
+        int k = i + n;
+        while (carry) {
+          uint64_t s = scratch[k] + carry;
+          carry = (s < carry) ? 1 : 0;
+          scratch[k] = s;
+          ++k;
+        }
+      }
+
+      // Montgomery reduction.
+      for (int i = 0; i < n; ++i) {
+        uint64_t q = scratch[i] * m0inv;
+        uint64_t carry = 0;
+        for (int j = 0; j < n; ++j) {
+          uint64_t hi;
+          uint64_t lo = mul128(q, mod[j], &hi);
+          uint64_t s = scratch[i + j] + lo;
+          uint64_t c = (s < lo) ? 1 : 0;
+          s += carry;
+          c += (s < carry) ? 1 : 0;
+          scratch[i + j] = s;
+          carry = hi + c;
+        }
+        int k = i + n;
+        while (carry) {
+          uint64_t s = scratch[k] + carry;
+          carry = (s < carry) ? 1 : 0;
+          scratch[k] = s;
+          ++k;
+        }
+      }
+
+      for (int i = 0; i < n; ++i) out[i] = scratch[n + i];
+      if (scratch[2 * n] != 0 || cmpN(out, mod.data(), n) >= 0) {
+        subN(out, mod.data(), n);
+      }
+    }
+
+    std::vector<uint64_t> toMont(const std::vector<uint64_t> &a) const
+    {
+      std::vector<uint64_t> aa(n, 0);
+      for (int i = 0; i < n && i < static_cast<int>(a.size()); ++i) aa[i] = a[i];
+      std::vector<uint64_t> out(n);
+      mul(aa.data(), r2.data(), out.data());
+      return out;
+    }
+
+    std::vector<uint64_t> fromMont(const std::vector<uint64_t> &a) const
+    {
+      std::vector<uint64_t> out(n);
+      mul(a.data(), unit.data(), out.data());
+      return out;
+    }
+
+    std::vector<uint64_t> pow(const std::vector<uint64_t> &baseM,
+                              const std::vector<uint64_t> &exp) const
+    {
+      std::vector<uint64_t> result = oneM;
+      std::vector<uint64_t> temp(n);
+
+      int top = static_cast<int>(exp.size()) - 1;
+      if (top < 0) return result;
+      while (top > 0 && exp[top] == 0) --top;
+      if (top == 0 && exp[0] == 0) return result;
+
+      int topBit = 63;
+      while (((exp[top] >> topBit) & 1) == 0) --topBit;
+
+      for (int limb = top; limb >= 0; --limb) {
+        int startBit = (limb == top) ? topBit : 63;
+        for (int b = startBit; b >= 0; --b) {
+          mul(result.data(), result.data(), temp.data());
+          result.swap(temp);
+          if ((exp[limb] >> b) & 1) {
+            mul(result.data(), baseM.data(), temp.data());
+            result.swap(temp);
+          }
+        }
+      }
+      return result;
+    }
+
+    // Uniform-ish witness in [2, m-2].
+    std::vector<uint64_t> randomWitness(std::mt19937 &gen) const
+    {
+      std::vector<uint64_t> a(n, 0);
+      for (int i = 0; i < n; ++i) {
+        uint64_t hi = static_cast<uint64_t>(gen());
+        uint64_t lo = static_cast<uint64_t>(gen());
+        a[i] = (hi << 32) | lo;
+      }
+
+      int bits = bitLength(mod);
+      int topBits = bits - 64 * (n - 1);
+      if (topBits < 64) a[n - 1] &= ((1ULL << topBits) - 1);
+
+      // a < 2^bits < 2*m, so one subtraction is enough.
+      if (cmpN(a.data(), mod.data(), n) >= 0) subN(a.data(), mod.data(), n);
+
+      std::vector<uint64_t> nm1 = mod;
+      subOne(nm1);
+      if (cmpN(a.data(), nm1.data(), n) == 0) {
+        a.assign(n, 0);
+        a[0] = 2;
+      }
+
+      bool small = (a[0] < 2);
+      for (int i = 1; small && i < n; ++i) if (a[i] != 0) small = false;
+      if (small) {
+        a.assign(n, 0);
+        a[0] = 2;
+      }
+      return a;
+    }
+
+  private:
+    mutable std::vector<uint64_t> scratch;
+  };
 
 public:
   
@@ -88,8 +455,10 @@ public:
   }
   BigInt(int num)
   {
-    *this = BigInt((long long int)num);
+    initFromIntegral(num);
   }
+
+  BigInt(const BigInt &rhs) : sign(rhs.sign), bits(rhs.bits) {}
 
   BigInt &operator=(const BigInt &rhs)
   {
@@ -100,26 +469,26 @@ public:
     return *this;
   }
 
-  BigInt &operator=(const int &rhs)
+  template <typename T,
+            typename std::enable_if<std::is_integral<T>::value &&
+                                    !std::is_same<T, bool>::value, int>::type = 0>
+  BigInt &operator=(T rhs)
   {
     *this = BigInt(rhs);
     return *this;
   }
 
+  template <typename T,
+            typename std::enable_if<std::is_integral<T>::value &&
+                                    !std::is_same<T, bool>::value, int>::type = 0>
+  BigInt(T num)
+  {
+    initFromIntegral(num);
+  }
+
   BigInt(long long int num)
   {
-    if (num == 0) {
-      bits.push_back(false);
-      return;
-    }
-    if (num < 0) {
-      sign = true;
-      num = -num;
-    }
-    while (num > 0) {
-      bits.push_back(num % 2);
-      num /= 2;
-    }
+    initFromIntegral(num);
   }
 
   BigInt operator+(const BigInt &rhs) const
@@ -129,7 +498,8 @@ public:
     return result;
   }
 
-  BigInt operator+(const int &rhs) const
+  template <typename T, EnableIfIntegral<T> = 0>
+  BigInt operator+(T rhs) const
   {
     return *this + BigInt(rhs);
   }
@@ -158,6 +528,12 @@ public:
     }
     result.trim();
     return result;
+  }
+
+  template <typename T, EnableIfIntegral<T> = 0>
+  BigInt operator^(T rhs) const
+  {
+    return *this ^ BigInt(rhs);
   }
 
   BigInt &operator/=(const BigInt &rhs)
@@ -273,7 +649,8 @@ public:
     return *this;
   }
 
-  bool operator==(const int &rhs) const
+  template <typename T, EnableIfIntegral<T> = 0>
+  bool operator==(T rhs) const
   {
     return *this == BigInt(rhs);
   }
@@ -322,7 +699,8 @@ public:
     return divmod(divisor).second;
   }
 
-  BigInt operator%(const int &rhs) const
+  template <typename T, EnableIfIntegral<T> = 0>
+  BigInt operator%(T rhs) const
   {
     return *this % BigInt(rhs);
   }
@@ -360,12 +738,14 @@ public:
     return (*this < rhs) || (*this == rhs);
   }
 
-  bool operator<=(const int &rhs) const
+  template <typename T, EnableIfIntegral<T> = 0>
+  bool operator<=(T rhs) const
   {
     return *this <= BigInt(rhs);
   }
 
-  BigInt operator/(const int &rhs) const
+  template <typename T, EnableIfIntegral<T> = 0>
+  BigInt operator/(T rhs) const
   {
     return *this / BigInt(rhs);
   }
@@ -388,6 +768,12 @@ public:
     return !(*this < rhs);
   }
 
+  template <typename T, EnableIfIntegral<T> = 0>
+  bool operator>=(T rhs) const
+  {
+    return *this >= BigInt(rhs);
+  }
+
   BigInt abs() const
   {
     BigInt result = *this;
@@ -400,7 +786,8 @@ public:
     return !(*this == rhs);
   }
 
-  bool operator!=(const int &rhs) const
+  template <typename T, EnableIfIntegral<T> = 0>
+  bool operator!=(T rhs) const
   {
     return !(*this == BigInt(rhs));
   }
@@ -410,7 +797,8 @@ public:
     return !(*this <= rhs);
   }
 
-  bool operator>(const int &rhs) const
+  template <typename T, EnableIfIntegral<T> = 0>
+  bool operator>(T rhs) const
   {
     return *this > BigInt(rhs);
   }
@@ -429,12 +817,14 @@ public:
     return result;
   }
 
-  BigInt operator&(const int &rhs) const
+  template <typename T, EnableIfIntegral<T> = 0>
+  BigInt operator&(T rhs) const
   {
     return (*this & BigInt(rhs));
   }
 
-  BigInt operator*(int rhs) const
+  template <typename T, EnableIfIntegral<T> = 0>
+  BigInt operator*(T rhs) const
   {
     return *this * BigInt(rhs);
   }
@@ -487,7 +877,8 @@ public:
     }
   }
 
-  bool operator<(const int &rhs) const
+  template <typename T, EnableIfIntegral<T> = 0>
+  bool operator<(T rhs) const
   {
     return *this < BigInt(rhs);
   }
@@ -568,6 +959,12 @@ public:
     return result;
   }
 
+  template <typename T, EnableIfIntegral<T> = 0>
+  BigInt operator|(T rhs) const
+  {
+    return *this | BigInt(rhs);
+  }
+
   bool operator||(const BigInt &rhs) const
   {
     return (bool)*this || (bool)rhs;
@@ -597,7 +994,8 @@ public:
     return result;
   }
 
-  BigInt operator-(const int &rhs) const
+  template <typename T, EnableIfIntegral<T> = 0>
+  BigInt operator-(T rhs) const
   {
     return *this - BigInt(rhs);
   }
@@ -635,17 +1033,8 @@ public:
     return result;
   }
 
-  // Miller-Rabin test, now accepts a generator to avoid re-seeding in a loop.
-  bool millerRabinTest(BigInt d, std::mt19937& generator) const {
-    // Generate a random witness 'a' in the range [2, n-2].
-    // This is a more robust way to select a witness than the previous method.
-    BigInt upper_bound = *this - 2;
-    BigInt a;
-    do {
-        // Generate a random number with the same bit length as `this` to get good distribution.
-        a = BigInt::generateRandom(this->bits.size(), generator);
-    } while (a < 2 || a > upper_bound);
-
+  // Miller-Rabin round for a fixed witness.
+  bool millerRabinTestBase(BigInt d, const BigInt &a) const {
     BigInt x = modPow(a, d, *this);
 
     if (x == 1 || x == *this - 1) {
@@ -662,6 +1051,61 @@ public:
     return false;
   }
 
+  // Miller-Rabin test with a random witness, avoiding re-seeding in a loop.
+  bool millerRabinTest(BigInt d, std::mt19937& generator) const {
+    // Generate a random witness 'a' in the range [2, n-2].
+    BigInt upper_bound = *this - 2;
+    BigInt a;
+    do {
+        // Generate a random number with the same bit length as `this` to get good distribution.
+        a = BigInt::generateRandom(this->bits.size(), generator);
+    } while (a < 2 || a > upper_bound);
+
+    return millerRabinTestBase(d, a);
+  }
+
+private:
+  // Miller-Rabin in limb/Montgomery arithmetic. Used for candidates above the
+  // deterministic small-number range, where the vector<bool> arithmetic is far
+  // too slow for 1024/2048-bit prime generation.
+  bool isPrimeMontgomery(int k) const {
+    std::vector<uint64_t> mod = toLimbs();
+    Montgomery mont(mod);
+
+    // n - 1 = d * 2^s, with d odd.
+    std::vector<uint64_t> d = mod;
+    d[0] -= 1; // modulus is odd
+    int s = 0;
+    while ((d[0] & 1) == 0) {
+      Montgomery::shr1(d);
+      ++s;
+    }
+
+    std::mt19937 generator(std::chrono::steady_clock::now().time_since_epoch().count());
+    for (int round = 0; round < k; ++round) {
+      std::vector<uint64_t> a = mont.randomWitness(generator);
+      std::vector<uint64_t> x = mont.pow(mont.toMont(a), d);
+
+      if (Montgomery::cmpN(x.data(), mont.oneM.data(), mont.n) == 0) continue;
+      if (Montgomery::cmpN(x.data(), mont.negOneM.data(), mont.n) == 0) continue;
+
+      bool passed = false;
+      for (int r = 1; r < s; ++r) {
+        std::vector<uint64_t> sq(mont.n);
+        mont.mul(x.data(), x.data(), sq.data());
+        x.swap(sq);
+        if (Montgomery::cmpN(x.data(), mont.oneM.data(), mont.n) == 0) return false;
+        if (Montgomery::cmpN(x.data(), mont.negOneM.data(), mont.n) == 0) {
+          passed = true;
+          break;
+        }
+      }
+      if (!passed) return false;
+    }
+    return true;
+  }
+
+public:
   // isPrime test, updated to use the new millerRabinTest.
   // Increased default rounds to 40 for better security with large primes.
   bool isPrime(int k = 40) const {
@@ -674,14 +1118,23 @@ public:
         d >>= 1;
     }
 
-    // Create a single, seeded generator for all Miller-Rabin rounds.
-    // This is much more efficient than re-seeding for every round.
-    std::mt19937 generator(std::chrono::steady_clock::now().time_since_epoch().count());
-    for (int i = 0; i < k; i++) {
-        if (!millerRabinTest(d, generator)) return false;
+    // For n < 2^81 the first 13 prime bases are a proven deterministic test
+    // (Jaeschke/Sorenson-Webster bounds). With k >= 13 this avoids random
+    // rounds entirely; smaller k honours the requested number of rounds.
+    if (bits.size() <= 81) {
+        static const int bases[] = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41};
+        const int rounds = std::min(k, 13);
+        for (int i = 0; i < rounds; ++i) {
+            int a = bases[i];
+            if (*this == a) return true;
+            if (*this < a) continue;
+            if (!millerRabinTestBase(d, BigInt(a))) return false;
+        }
+        return true;
     }
 
-    return true;
+    // Large candidates use the limb-based Montgomery path.
+    return isPrimeMontgomery(k);
   }
 
   static BigInt generatePrime(int bitLength)
@@ -690,9 +1143,9 @@ public:
     return generatePrime(bitLength, 40);
   }
 
-  // --- OPTIMIZED PRIME GENERATOR ---
-  // This version is significantly faster for large primes (e.g., 512+ bits).
-  static BigInt generatePrime(int bitLength, int mrRounds)
+  // Randomized trial-division + Miller-Rabin generator. Used for sizes up to
+  // 81 bits (where isPrime() is deterministic and cheap) and as a fallback.
+  static BigInt generatePrimeSimple(int bitLength, int mrRounds)
   {
     if (bitLength < 2) return BigInt(2);
 
@@ -708,48 +1161,136 @@ public:
         881,883,887,907,911,919,929,937,941,947,953,967,971,977,983,991,997};
 
     std::mt19937 generator(std::chrono::steady_clock::now().time_since_epoch().count());
-    BigInt candidate;
 
     while (true) {
-      // --- Step 1: Generate a new random candidate ---
-      // OPTIMIZATION: Instead of incrementing (candidate += 2), we generate a new
-      // random number each time. This is statistically more efficient for finding
-      // large primes than sequential searching.
-      candidate = BigInt::generateRandom(bitLength, generator);
-      
-      // Ensure the candidate has the correct properties for a prime of this size:
-      // 1. MSB is 1: To guarantee it has the desired bitLength.
+      BigInt candidate = BigInt::generateRandom(bitLength, generator);
+
+      // MSB = 1 gives the requested bit length, LSB = 1 keeps it odd.
       candidate.bits.resize(bitLength, false);
       candidate.bits[bitLength - 1] = true;
-      // 2. LSB is 1: To guarantee it is an odd number (since 2 is handled separately).
       candidate.bits[0] = true;
       candidate.trim();
 
-      // --- Step 2: Trial division with small primes ---
-      // Quickly eliminate candidates divisible by small primes.
+      // Trial division. For bitLength <= 10 the candidate may itself be one of
+      // the small primes, in which case it must not be rejected.
+      const bool checkEqual = (bitLength <= 10);
+      std::vector<uint64_t> limbs = candidate.toLimbs();
       bool composite = false;
       for (int p : smallPrimes) {
-        if (candidate.smallMod(p) == 0) {
+        if (checkEqual && candidate == p) continue;
+        if (smallModLimbs(limbs, p) == 0) {
             composite = true;
             break;
         }
       }
 
-      if (composite) {
-        continue; // Failed trial division, generate a new candidate.
+      if (!composite && candidate.isPrime(mrRounds)) {
+          return candidate;
+      }
+    }
+  }
+
+  // Odd primes below the sieving limit, built once on first use.
+  // The bound and the window size can be tuned at compile time with
+  // -DFBIGINT_SIEVE_LIMIT=... and -DFBIGINT_SIEVE_WINDOW=...
+  static const std::vector<uint32_t>& sievePrimes()
+  {
+#ifdef FBIGINT_SIEVE_LIMIT
+    static const uint32_t kLimit = FBIGINT_SIEVE_LIMIT;
+#else
+    static const uint32_t kLimit = 200000;
+#endif
+    static const std::vector<uint32_t> primes = []() {
+      std::vector<bool> composite(kLimit + 1, false);
+      std::vector<uint32_t> result;
+      for (uint32_t i = 3; i <= kLimit; i += 2) {
+        if (!composite[i]) {
+          result.push_back(i);
+          if ((uint64_t)i * i <= kLimit) {
+            for (uint64_t j = (uint64_t)i * i; j <= kLimit; j += 2 * (uint64_t)i) {
+              composite[(size_t)j] = true;
+            }
+          }
+        }
+      }
+      return result;
+    }();
+    return primes;
+  }
+
+  // Fast generator: pick a random odd start and sieve a whole window of odd
+  // candidates with all primes below 200000 before running Miller-Rabin.
+  // This avoids a full smallMod() pass for every rejected candidate.
+  static BigInt generatePrimeFast(int bitLength, int mrRounds)
+  {
+    // Up to 81 bits the deterministic Miller-Rabin path in isPrime() is cheap
+    // enough that the sieve costs more than it saves. It also keeps the window
+    // from overflowing the requested bit range for small sizes.
+    if (bitLength < 82) {
+      return generatePrimeSimple(bitLength, mrRounds);
+    }
+
+#ifdef FBIGINT_SIEVE_WINDOW
+    static const int kWindow = FBIGINT_SIEVE_WINDOW;
+#else
+    static const int kWindow = 4096;
+#endif
+    static const BigInt kTwo(2);
+    std::vector<bool> composite(kWindow);
+    std::mt19937 generator(std::chrono::steady_clock::now().time_since_epoch().count());
+
+    while (true) {
+      BigInt start = BigInt::generateRandom(bitLength, generator);
+      start.bits.resize(bitLength, false);
+      start.bits[bitLength - 1] = true;
+      start.bits[0] = true;
+      start.trim();
+
+      std::fill(composite.begin(), composite.end(), false);
+      std::vector<uint64_t> startLimbs = start.toLimbs();
+
+      // For each odd prime p, the first offset j with (start + 2*j) % p == 0
+      // is j = (-start mod p) * inverse(2) mod p.
+      for (uint32_t p : sievePrimes()) {
+        uint32_t r = smallModLimbs(startLimbs, p);
+        uint32_t rhs = (r == 0) ? 0 : p - r;
+        uint32_t inv2 = (p + 1) / 2;
+        uint32_t j = static_cast<uint32_t>((static_cast<uint64_t>(rhs) * inv2) % p);
+        for (; j < static_cast<uint32_t>(kWindow); j += p) {
+          composite[j] = true;
+        }
       }
 
-      // --- Step 3: Perform Miller-Rabin primality test ---
-      // This is a probabilistic test. More rounds increase confidence.
-      if (candidate.isPrime(mrRounds)) {
-          return candidate; // Found a probable prime!
+      BigInt candidate = start;
+      for (int j = 0; j < kWindow; ++j) {
+        if (!composite[j] && static_cast<int>(candidate.bits.size()) == bitLength) {
+          if (candidate.isPrime(mrRounds)) {
+            return candidate;
+          }
+        }
+        candidate += kTwo;
       }
-      // If not prime, the loop continues to generate and test a new candidate.
     }
+  }
+
+  static BigInt generatePrimeFast(int bitLength)
+  {
+    return generatePrimeFast(bitLength, 40);
+  }
+
+  static BigInt generatePrime(int bitLength, int mrRounds)
+  {
+    if (bitLength < 2) return BigInt(2);
+    if (bitLength < 82) return generatePrimeSimple(bitLength, mrRounds);
+    return generatePrimeFast(bitLength, mrRounds);
   }
 
   // Generate two distinct primes of roughly half totalBits each (useful for RSA keygen)
   static std::pair<BigInt, BigInt> generatePrimePair(int totalBits, int mrRounds=40) {
+    // There is no pair of distinct primes with 1+1 or 2+2 bits.
+    if (totalBits < 3 || totalBits == 4) {
+      throw std::invalid_argument("generatePrimePair requires totalBits >= 3 and != 4");
+    }
     int pBits = totalBits / 2;
     int qBits = totalBits - pBits; // ensure total
     BigInt p = generatePrime(pBits, mrRounds);
@@ -795,25 +1336,106 @@ public:
     return a << shift;
   }
 
+private:
+  static BigInt modPowMontgomery(const BigInt &base, const BigInt &exp, const BigInt &modulus)
+  {
+    std::vector<uint64_t> m = modulus.toLimbs();
+    Montgomery mont(m);
+    std::vector<uint64_t> b = base.toLimbs();
+    std::vector<uint64_t> e = exp.toLimbs();
+    std::vector<uint64_t> bm = mont.toMont(b);
+    std::vector<uint64_t> rm = mont.pow(bm, e);
+    return fromLimbs(mont.fromMont(rm));
+  }
+
+public:
   static BigInt modPow(BigInt base, BigInt exp, BigInt modulus)
   {
+    if (modulus == 0) {
+      throw std::invalid_argument("Division by zero in modPow");
+    }
+    if (modulus < 0) modulus = -modulus;
     if (modulus == 1) return 0;
-    BigInt result = 1;
+
+    if (exp < 0) {
+      BigInt inverse = modInverse(base, modulus);
+      if (inverse == 0) {
+        // modulus > 1, so 0 can only mean "not invertible".
+        throw std::domain_error("modPow: negative exponent requires an invertible base");
+      }
+      return modPow(inverse, -exp, modulus);
+    }
+
     base %= modulus;
-    while (exp > 0) {
-        if (!exp.isEven()) result = (result * base) % modulus;
-        base = (base * base) % modulus;
-        exp >>= 1;
+    if (base < 0) base += modulus; // canonical residue in [0, modulus)
+
+    // Large odd moduli are much faster in limb/Montgomery form.
+    if (!modulus.isEven() && modulus.bits.size() >= 128) {
+      return modPowMontgomery(base, exp, modulus);
+    }
+
+    // Sliding-window exponentiation. It saves roughly one multiplication per
+    // few exponent bits compared with the plain square-and-multiply loop.
+    const int expBits = static_cast<int>(exp.bits.size());
+    int w = 1;
+    if (expBits > 8)   w = 2;
+    if (expBits > 24)  w = 3;
+    if (expBits > 64)  w = 4;
+    if (expBits > 160) w = 5;
+    if (expBits > 384) w = 6;
+
+    // Odd powers of base: powers[1], powers[3], ..., powers[2^w - 1].
+    const int tableSize = 1 << w;
+    std::vector<BigInt> powers(tableSize);
+    powers[1] = base;
+    if (w > 1) {
+      BigInt base2 = (base * base) % modulus;
+      for (int v = 3; v < tableSize; v += 2) {
+        powers[v] = (powers[v - 2] * base2) % modulus;
+      }
+    }
+
+    BigInt result = 1;
+    int i = expBits - 1;
+    while (i >= 0) {
+      if (!exp.bits[i]) {
+        result = (result * result) % modulus;
+        --i;
+        continue;
+      }
+
+      // Take the longest window ending at i whose low bit is set.
+      int low = std::max(0, i - w + 1);
+      while (!exp.bits[low]) ++low;
+
+      int value = 0;
+      for (int b = i; b >= low; --b) {
+        value = (value << 1) | (exp.bits[b] ? 1 : 0);
+      }
+      for (int b = low; b <= i; ++b) {
+        result = (result * result) % modulus;
+      }
+      result = (result * powers[value]) % modulus;
+      i = low - 1;
     }
     return result;
   }
 
   static BigInt modInverse(BigInt a, BigInt p)
   {
+    if (p == 0) {
+      throw std::invalid_argument("Division by zero in modInverse");
+    }
+    p = p.abs();
+    if (p == 1) return BigInt(0); // canonical residue modulo 1
+
+    // Use a canonical residue so negative inputs get the right inverse.
+    BigInt nr = a % p;
+    if (nr < 0) nr += p;
+
     BigInt val(0);
     BigInt nt(1);
     BigInt r(p);
-    BigInt nr(a.abs());
 
     while (nr != 0)
     {
@@ -829,10 +1451,11 @@ public:
       r = tmp;
     }
 
-    if (r > 1) {
+    if (r != 1) {
         return BigInt(0); // No modular inverse exists
     }
 
+    val %= p;
     if (val < 0)
       val += p;
 
